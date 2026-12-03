@@ -59,6 +59,15 @@ When stdin is not a terminal, the menus fall back to numbered prompts.
 - **Restored files are not staged:** run `git status` / `git add` yourself.
 - **Unreachable blobs have no path**, so they are only searched when you pick the repository root, and restoring one asks you for a file name.
 - Large unreachable blobs (over 2 MB) are skipped.
+- File names with non-ASCII characters (e.g. `özet.md`) are matched and restored as they are.
+
+## Tests
+
+```bash
+python -m unittest
+```
+
+The tests build a throwaway git repository, so they only need `git` on PATH.
 
 ## Author
 
