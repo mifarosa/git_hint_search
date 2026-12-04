@@ -67,18 +67,26 @@ MAGIC_FORMATS = [
 
 
 # ---------------------------------------------------------------- git helpers
+# core.quotePath=false keeps non-ASCII paths (e.g. "özet.md") readable instead of
+# "\303\266zet.md", so they match the hint and can be passed back to git show.
+GIT = ("git", "-c", "core.quotePath=false")
+
+
+def _run_git(repo, args, **kwargs):
+    try:
+        return subprocess.run([*GIT, "-C", repo, *args], capture_output=True, check=False, **kwargs)
+    except FileNotFoundError:
+        sys.exit("git was not found. Install git and make sure it is on PATH.")
+
+
 def git(repo, *args):
     """Run a git command and return stdout as text."""
-    res = subprocess.run(
-        ["git", "-C", repo, *args],
-        capture_output=True, text=True, encoding="utf-8", errors="replace",
-    )
-    return res.stdout
+    return _run_git(repo, args, text=True, encoding="utf-8", errors="replace").stdout
 
 
-def git_bytes(repo, *args):
+def git_bytes(repo, *args, stdin=None):
     """Run a git command and return (returncode, raw stdout bytes)."""
-    res = subprocess.run(["git", "-C", repo, *args], capture_output=True)
+    res = _run_git(repo, args, input=stdin)
     return res.returncode, res.stdout
 
 
@@ -372,15 +380,23 @@ def collect_content_events(repo, hint, spec):
         "--no-color", "--pretty=format:<<C>>%h|%ad|%an|%s", "--date=short", *spec,
     )
     found = {}  # (sha, path, kind) -> item, so each file/commit appears once
-    commit, path = None, None
+    commit, path, in_hunk = None, None, False
     for line in out.splitlines():
         if line.startswith("<<C>>"):
-            commit = parse_commit(line[5:])
+            commit, path, in_hunk = parse_commit(line[5:]), None, False
         elif line.startswith("diff --git "):
-            path = line.split(" b/", 1)[-1]
-        elif line.startswith(("+++", "---")):
-            continue
-        elif line[:1] in ("+", "-") and hint.lower() in line.lower() and commit and path:
+            path, in_hunk = None, False
+        elif not in_hunk and line.startswith("+++ "):
+            # "+++ b/path" names the new file; "+++ /dev/null" means it was deleted.
+            target = line[4:]
+            path = target[2:] if target.startswith("b/") else path
+        elif not in_hunk and line.startswith("--- "):
+            source = line[4:]
+            path = source[2:] if source.startswith("a/") else path
+        elif line.startswith("@@"):
+            in_hunk = True
+        # Inside a hunk every line is content, even "--- sql comment" or "+++i".
+        elif in_hunk and line[:1] in ("+", "-") and hint.lower() in line.lower() and commit and path:
             kind = "ADDED" if line[0] == "+" else "REMOVED"
             key = (commit["sha"], path, kind)
             if key in found:
@@ -396,13 +412,15 @@ def collect_blobs(repo, hint, chosen):
     items = []
     out = git(repo, "fsck", "--unreachable", "--no-reflogs", "--no-progress")
     needle = hint.lower().encode("utf-8")
-    for line in out.splitlines():
-        if not line.startswith("unreachable blob"):
-            continue
-        sha = line.split()[-1]
-        size = git(repo, "cat-file", "-s", sha).strip()
-        if not size.isdigit() or int(size) > MAX_BLOB_SIZE:
-            continue
+    shas = [line.split()[-1] for line in out.splitlines() if line.startswith("unreachable blob")]
+    if not shas:
+        return items
+    # One git process for every size instead of one per blob.
+    _, sizes = git_bytes(repo, "cat-file", "--batch-check=%(objectname) %(objectsize)",
+                         stdin="\n".join(shas).encode() + b"\n")
+    small = [sha for sha, size in (row.split() for row in sizes.decode().splitlines() if " " in row)
+             if size.isdigit() and int(size) <= MAX_BLOB_SIZE]
+    for sha in small:
         _, data = git_bytes(repo, "cat-file", "-p", sha)
         if needle not in data.lower():
             continue
@@ -410,7 +428,7 @@ def collect_blobs(repo, hint, chosen):
         if chosen and fmt not in chosen and not (fmt.startswith("ZIP-based") and chosen & ZIP_BASED):
             continue
         text = data.decode("utf-8", errors="replace")
-        first = next((l.strip() for l in text.splitlines() if hint.lower() in l.lower()), "")
+        first = next((ln.strip() for ln in text.splitlines() if hint.lower() in ln.lower()), "")
         items.append({
             "sha": sha[:10], "full": sha, "date": "", "author": "", "subject": "",
             "kind": "BLOB", "path": "(no name)", "note": first[:100], "format": fmt,
@@ -439,8 +457,8 @@ def view_item(repo, item):
         print(f"    (binary, {len(data)} bytes, {format_from_bytes(data, item['path'])})")
         return
     lines = data.decode("utf-8", errors="replace").splitlines()
-    for l in lines[:40]:
-        print("    | " + l)
+    for line in lines[:40]:
+        print("    | " + line)
     if len(lines) > 40:
         print(f"    | ... ({len(lines) - 40} more lines)")
 
